@@ -4,7 +4,7 @@ set -e
 
 # Resolve absolute paths based on the script's location
 ZICRO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BRIDGE_DIR="$(cd "$ZICRO_DIR/../zicro-wgpu-bridge" && pwd)"
+BRIDGE_DIR="$(cd "$ZICRO_DIR/zicro-wgpu-bridge" && pwd)"
 
 echo "=========================================="
 echo " Building Bridge (Rust cdylib)"
