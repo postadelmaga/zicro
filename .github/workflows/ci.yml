@@ -2,7 +2,9 @@
 # nothing here may turn green by skipping. Jobs that need what a stock runner lacks are
 # separate and say so:
 #   * check-z needs the Z (and Zart) repositories at the refs pinned in ci/*.ref —
-#     grant a token with read access as Z_READ_TOKEN if they are private;
+#     both are private: each has a read-only deploy key, whose private half is the
+#     secret Z_DEPLOY_KEY / ZART_DEPLOY_KEY here (a deploy key does not expire; the
+#     token used before did, and the job went red with no change to the code);
 #   * z-session needs KVM: a self-hosted runner labelled `kvm`, started manually. None is
 #     registered on purpose (public repo: a fork PR could run code on it) — see ci/README.md.
 name: ci
@@ -97,13 +99,13 @@ jobs:
           repository: postadelmaga/Z
           ref: ${{ steps.refs.outputs.z }}
           path: Z
-          token: ${{ secrets.Z_READ_TOKEN || github.token }}
+          ssh-key: ${{ secrets.Z_DEPLOY_KEY }}
       - uses: actions/checkout@v4
         with:
           repository: postadelmaga/Zart
           ref: ${{ steps.refs.outputs.zart }}
           path: Zart
-          token: ${{ secrets.Z_READ_TOKEN || github.token }}
+          ssh-key: ${{ secrets.ZART_DEPLOY_KEY }}
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
@@ -152,13 +154,13 @@ jobs:
           repository: postadelmaga/Z
           ref: ${{ steps.refs.outputs.z }}
           path: Z
-          token: ${{ secrets.Z_READ_TOKEN || github.token }}
+          ssh-key: ${{ secrets.Z_DEPLOY_KEY }}
       - uses: actions/checkout@v4
         with:
           repository: postadelmaga/Zart
           ref: ${{ steps.refs.outputs.zart }}
           path: Zart
-          token: ${{ secrets.Z_READ_TOKEN || github.token }}
+          ssh-key: ${{ secrets.ZART_DEPLOY_KEY }}
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
