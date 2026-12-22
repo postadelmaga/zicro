@@ -2,7 +2,7 @@
 
 # ◇ zicro
 
-**[Micro](https://github.com/postadelmaga/Micro), ported to Zig — the minimal, generic core of the Frame architecture.**
+**Micro, ported to Zig — the minimal, generic core of the Frame architecture.**
 
 A tiny modules + bus micro-kernel: a string-named pub/sub bus, a generic undoable
 document, and an in-process module runtime. On top of it — in separate, optional
