@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
+                .imports = &.{.{ .name = "zicro", .module = zicro }},
             });
             // webgpu.h come modulo (0.17 ha rimosso `@cImport`): qui l'header lo
             // porta la dipendenza prebuilt, quindi lo step lo crea Zicro.
@@ -62,6 +63,7 @@ pub fn build(b: *std.Build) void {
             // modulo C, che porta con sé stb e (dove c'è) HarfBuzz — una volta sola.
             text_c.attach(wgpu, target, optimize, .native);
             wgpu.addLibraryPath(wgpu_dep.path("lib"));
+            wgpu.addRPath(wgpu_dep.path("lib"));
             wgpu.linkSystemLibrary("wgpu_native", .{});
 
             const wgpu_tests = b.addTest(.{ .root_module = wgpu });
@@ -103,6 +105,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{.{ .name = "zicro", .module = zicro }},
         });
         // Come la forma desktop: text.zig è raggiungibile via paint_gl.zig.
         // webgpu.h invece lo traduce il consumatore (vedi il commento sopra).

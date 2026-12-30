@@ -244,8 +244,9 @@ test "a headless device comes up, and says whether it will take our SPIR-V" {
     std.debug.print("wgpu: device up, SPIR-V source {s}\n", .{if (gpu.spirv) "yes" else "no"});
 }
 
-const paint = @import("paint.zig");
-const paint_gl = @import("paint_gl.zig");
+const zicro = @import("zicro");
+const paint = zicro.paint;
+const paint_gl = zicro.paint_gl;
 
 /// `paint.GlBackend` on a WebGPU device: the 2D canvas drawn by the GPU.
 ///
