@@ -181,6 +181,9 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
     // --- frame pacing (`waitFrame`) -------------------------------------------------------
     /// Counter of the main surface's frame callbacks; `waitFrame` futex-waits on it.
     frame_seq: std.atomic.Value(u32) = .init(0),
+    /// Same, for the video subsurface (`waitVideoFrame`). Separate on purpose: sharing
+    /// `frame_seq` would make `waitFrame` return early on every video callback.
+    video_seq: std.atomic.Value(u32) = .init(0),
     frame_cb: ?*wl.Callback = null,
     /// Set by an unmap (remap for a resize, hide to tray) until the compositor has
     /// seen it: configures that arrive meanwhile were sent BEFORE the unmap, which
@@ -1304,8 +1307,36 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
         }
     }
 
+    /// Block ANY thread until the video subsurface's pending frame callback clears
+    /// (`!videoBusy()`), or `timeout_ms` elapses / teardown begins. Race-free:
+    /// samples `video_seq` before testing `video_pending` so a wake between the
+    /// check and futex wait returns EAGAIN instead of sleeping until timeout.
+    pub fn waitVideoFrame(self: *Window, timeout_ms: u32) bool {
+        if (!self.video_pending.load(.acquire)) return true;
+        if (self.frame_teardown.load(.acquire)) return false;
+        const deadline = monotonicNs() + @as(i64, timeout_ms) * 1_000_000;
+        while (true) {
+            const start = self.video_seq.load(.acquire);
+            if (!self.video_pending.load(.acquire)) return true;
+            if (self.frame_teardown.load(.acquire)) return false;
+            const now = monotonicNs();
+            if (now >= deadline) return false;
+            const left: u64 = @intCast(deadline - now);
+            const ts: linux.timespec = .{
+                .sec = @intCast(left / 1_000_000_000),
+                .nsec = @intCast(left % 1_000_000_000),
+            };
+            const rc = linux.futex_4arg(&self.video_seq.raw, .{ .cmd = .WAIT, .private = true }, start, &ts);
+            switch (linux.errno(rc)) {
+                .SUCCESS, .AGAIN, .INTR => {},
+                else => return !self.video_pending.load(.acquire),
+            }
+        }
+    }
+
     fn wakeFrameWaiters(self: *Window) void {
         _ = linux.futex_3arg(&self.frame_seq.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+        _ = linux.futex_3arg(&self.video_seq.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
     }
 
     fn cancelFrameCallback(self: *Window) void {
@@ -1666,6 +1697,8 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
         const self: *Window = @ptrCast(@alignCast(data.?));
         callback.destroy();
         self.video_pending.store(false, .release);
+        _ = self.video_seq.fetchAdd(1, .release);
+        self.wakeFrameWaiters();
     }
 
     // =====================================================================================

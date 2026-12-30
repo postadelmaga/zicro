@@ -410,6 +410,12 @@ pub const Window = struct {
         return self.inner.waitFrame(timeout_ms);
     }
 
+    /// Block any thread until the video subsurface's frame callback clears (`!videoBusy()`),
+    /// or `timeout_ms` elapses.
+    pub fn waitVideoFrame(self: *Window, timeout_ms: u32) bool {
+        return self.inner.waitVideoFrame(timeout_ms);
+    }
+
     // --- public API: lifecycle -------------------------------------------------------------
 
     /// The event loop: blocks until the window is closed or the connection drops.

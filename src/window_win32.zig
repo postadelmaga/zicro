@@ -703,6 +703,10 @@ pub const Window = if (builtin.os.tag != .windows) struct {} else struct {
         return false;
     }
 
+    pub fn waitVideoFrame(_: *Window, _: u32) bool {
+        return true;
+    }
+
     pub fn presentDmabuf(_: *Window, _: u8, _: i32, _: u32, _: u32, _: u32, _: u32, _: u64) bool {
         return false;
     }

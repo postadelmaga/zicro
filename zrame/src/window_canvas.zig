@@ -372,6 +372,10 @@ pub const Window = struct {
         return is_web;
     }
 
+    pub fn waitVideoFrame(_: *Window, _: u32) bool {
+        return true;
+    }
+
     // The dmabuf video plane is a Wayland path: callers fall back to `presentRgba`.
     pub fn hideVideo(_: *Window) void {}
     pub fn dmabufSupported(_: *Window, _: u32, _: u64) bool {
