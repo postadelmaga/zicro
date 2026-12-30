@@ -324,6 +324,14 @@ uint32_t zicro_pw_delay_frames(struct zicro_pw *pw) {
     return (uint32_t)(occ / (pw->channels ? pw->channels : 1)) + q;
 }
 
+// Signal any blocked zicro_pw_write/zicro_pw_read to return immediately, without
+// closing or freeing the stream. Safe to call from another thread before joining
+// the producer/consumer thread; call zicro_pw_close() only after the join.
+void zicro_pw_interrupt(struct zicro_pw *pw) {
+    if (!pw) return;
+    atomic_store_explicit(&pw->stop, 1, memory_order_release);
+}
+
 void zicro_pw_close(struct zicro_pw *pw) {
     if (!pw) return;
     atomic_store_explicit(&pw->stop, 1, memory_order_release); // wake a blocked app thread

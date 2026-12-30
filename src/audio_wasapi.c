@@ -92,6 +92,7 @@ typedef struct {
     UINT32 stream_latency;    /* frames */
     int started;
     unsigned reopens;
+    volatile LONG stop;
 } ZwOut;
 
 static void release_stream(ZwOut *o) {
@@ -192,6 +193,7 @@ int zicro_wasapi_write(void *h, const float *samples, unsigned frames) {
     unsigned done = 0;
     DWORD waited = 0;
     while (done < frames) {
+        if (InterlockedCompareExchange(&o->stop, 0, 0)) return 1;
         if (o->notifier && InterlockedExchange(&o->notifier->default_changed, 0)) reopen(o);
         if (!o->client && reopen(o) != 0) {
             /* No device right now: wait a little, give up on this block after ~2 s. */
@@ -214,6 +216,7 @@ int zicro_wasapi_write(void *h, const float *samples, unsigned frames) {
                 waited += 200;
                 if (waited >= 2000) return 1; /* engine not draining: drop, stay responsive */
             }
+            if (InterlockedCompareExchange(&o->stop, 0, 0)) return 1;
             continue;
         }
         UINT32 n = frames - done < room ? frames - done : room;
@@ -243,6 +246,13 @@ int zicro_wasapi_latency(void *h) {
 }
 
 unsigned zicro_wasapi_reopens(void *h) { return ((ZwOut *)h)->reopens; }
+
+void zicro_wasapi_interrupt(void *h) {
+    ZwOut *o = (ZwOut *)h;
+    if (!o) return;
+    InterlockedExchange(&o->stop, 1);
+    if (o->event) SetEvent(o->event);
+}
 
 void zicro_wasapi_close(void *h) {
     ZwOut *o = (ZwOut *)h;

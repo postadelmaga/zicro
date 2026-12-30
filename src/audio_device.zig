@@ -94,6 +94,13 @@ pub const DeviceOut = struct {
         return self.backend.reopens();
     }
 
+    /// Interrupt any blocking `play` / `playRaw` in progress from another thread, without
+    /// closing or freeing the device; subsequent writes return immediately. Safe to call
+    /// before joining the producer thread; call `close()` only after the join.
+    pub fn interrupt(self: *DeviceOut) void {
+        self.backend.interrupt();
+    }
+
     pub fn close(self: *DeviceOut) void {
         self.backend.close();
     }
@@ -148,6 +155,7 @@ const NullDev = struct {
     fn latencyFrames(_: *const NullDev) ?u32 {
         return null;
     }
+    fn interrupt(_: *NullDev) void {}
     fn close(_: *NullDev) void {}
 };
 
@@ -244,7 +252,10 @@ const MacOut = struct {
     extern "c" fn usleep(usec: c_uint) c_int;
 
     const NBUF = 8;
-    const Shared = struct { busy: [NBUF]std.atomic.Value(bool) };
+    const Shared = struct {
+        busy: [NBUF]std.atomic.Value(bool),
+        stop: std.atomic.Value(bool),
+    };
 
     a: *const Api,
     q: AudioQueueRef,
@@ -269,6 +280,7 @@ const MacOut = struct {
         const a = getApi() orelse return Error.OpenFailed;
         const shared = std.heap.c_allocator.create(Shared) catch return Error.OpenFailed;
         for (&shared.busy) |*b| b.* = .init(false);
+        shared.stop = .init(false);
         const frame_bytes: u32 = @as(u32, channels) * 4;
         const fmt = AudioStreamBasicDescription{
             .mSampleRate = @floatFromInt(rate),
@@ -302,6 +314,7 @@ const MacOut = struct {
         const step = max_buf_frames * @as(usize, @max(self.channels, 1));
         var rest = samples;
         while (rest.len > 0) {
+            if (self.shared.stop.load(.acquire)) return;
             const n = @min(rest.len, step);
             self.writeBuffer(rest[0..n]);
             rest = rest[n..];
@@ -309,11 +322,12 @@ const MacOut = struct {
     }
 
     fn writeBuffer(self: *MacOut, samples: []const f32) void {
+        if (self.shared.stop.load(.acquire)) return;
         const bytes = std.mem.sliceAsBytes(samples);
         const i = self.next;
         var spins: u32 = 0;
         while (self.shared.busy[i].load(.acquire)) : (spins += 1) {
-            if (spins > 2000) return;
+            if (self.shared.stop.load(.acquire) or spins > 2000) return;
             _ = usleep(1000);
         }
         if (self.bufs[i]) |b| {
@@ -365,6 +379,10 @@ const MacOut = struct {
         const wall: u64 = elapsed_ms * self.rate / 1000;
         const played: u64 = @min(pos, wall);
         return @intCast(@min(self.submitted -| played, std.math.maxInt(u32)));
+    }
+
+    fn interrupt(self: *MacOut) void {
+        self.shared.stop.store(true, .release);
     }
 
     fn close(self: *MacOut) void {
@@ -436,6 +454,7 @@ const WaveOut = struct {
     bufs: [NBUF][]u8, // buffer per header (grows to the largest block seen)
     next: usize,
     gpa: std.mem.Allocator,
+    stop: std.atomic.Value(bool),
 
     fn open(rate: u32, channels: u16) Error!WaveOut {
         const block_align: u16 = channels * 4; // f32
@@ -458,6 +477,7 @@ const WaveOut = struct {
             .bufs = undefined,
             .next = 0,
             .gpa = std.heap.c_allocator,
+            .stop = .init(false),
         };
         for (0..NBUF) |i| {
             self.hdrs[i] = .{ .lpData = undefined, .dwBufferLength = 0, .dwFlags = WHDR_DONE };
@@ -469,6 +489,7 @@ const WaveOut = struct {
     /// Copies the samples into the next free header (waiting for one if all are queued),
     /// (re)preparing and submitting it. Blocking write = backpressure.
     fn write(self: *WaveOut, samples: []const f32) void {
+        if (self.stop.load(.acquire)) return;
         const bytes = std.mem.sliceAsBytes(samples);
         const h = &self.hdrs[self.next];
         // Wait until this header has been consumed by the hardware, but with a
@@ -476,7 +497,7 @@ const WaveOut = struct {
         // forever — drop the block, so the thread stays responsive (stop/join).
         var spins: u32 = 0;
         while ((h.dwFlags & WHDR_DONE) == 0) : (spins += 1) {
-            if (spins > 2000) return;
+            if (self.stop.load(.acquire) or spins > 2000) return;
             Sleep(1);
         }
         if ((h.dwFlags & WHDR_PREPARED) != 0) _ = waveOutUnprepareHeader(self.hwo, h, @sizeOf(WAVEHDR));
@@ -498,6 +519,10 @@ const WaveOut = struct {
 
     fn latencyFrames(_: *const WaveOut) ?u32 {
         return null; // queue depth is known only in bytes queued, not device position
+    }
+
+    fn interrupt(self: *WaveOut) void {
+        self.stop.store(true, .release);
     }
 
     fn close(self: *WaveOut) void {
@@ -658,6 +683,11 @@ const WinOut = union(enum) {
             else => null,
         };
     }
+    fn interrupt(self: *WinOut) void {
+        switch (self.*) {
+            inline else => |*b| b.interrupt(),
+        }
+    }
     fn close(self: *WinOut) void {
         switch (self.*) {
             inline else => |*b| b.close(),
@@ -669,6 +699,7 @@ const WasapiOut = struct {
     extern fn zicro_wasapi_open(rate: c_uint, channels: c_uint) ?*anyopaque;
     extern fn zicro_wasapi_write(h: *anyopaque, samples: [*]const f32, frames: c_uint) c_int;
     extern fn zicro_wasapi_latency(h: *anyopaque) c_int;
+    extern fn zicro_wasapi_interrupt(h: *anyopaque) void;
     extern fn zicro_wasapi_close(h: *anyopaque) void;
     extern fn zicro_wasapi_reopens(h: *anyopaque) c_uint;
 
@@ -689,6 +720,9 @@ const WasapiOut = struct {
     }
     fn reopens(self: *const WasapiOut) u32 {
         return zicro_wasapi_reopens(self.h);
+    }
+    fn interrupt(self: *WasapiOut) void {
+        zicro_wasapi_interrupt(self.h);
     }
     fn close(self: *WasapiOut) void {
         zicro_wasapi_close(self.h);
@@ -757,11 +791,13 @@ const Alsa = struct {
     extern "c" fn snd_pcm_writei(pcm: *snd_pcm_t, buffer: *const anyopaque, size: c_ulong) c_long;
     extern "c" fn snd_pcm_recover(pcm: *snd_pcm_t, err: c_int, silent: c_int) c_int;
     extern "c" fn snd_pcm_prepare(pcm: *snd_pcm_t) c_int;
+    extern "c" fn snd_pcm_drop(pcm: *snd_pcm_t) c_int;
     extern "c" fn snd_pcm_drain(pcm: *snd_pcm_t) c_int;
     extern "c" fn snd_pcm_close(pcm: *snd_pcm_t) c_int;
 
     pcm: *snd_pcm_t,
     channels: u16,
+    stop: std.atomic.Value(bool),
 
     fn open(rate: u32, channels: u16) Error!Alsa {
         var pcm: *snd_pcm_t = undefined;
@@ -771,7 +807,7 @@ const Alsa = struct {
             _ = snd_pcm_close(pcm);
             return Error.OpenFailed;
         }
-        return .{ .pcm = pcm, .channels = channels };
+        return .{ .pcm = pcm, .channels = channels, .stop = .init(false) };
     }
 
     fn write(self: *Alsa, samples: []const f32) void {
@@ -779,8 +815,10 @@ const Alsa = struct {
         var off: usize = 0;
         const total_frames = samples.len / ch;
         while (off < total_frames) {
+            if (self.stop.load(.acquire)) return;
             const n = snd_pcm_writei(self.pcm, samples.ptr + off * ch, @intCast(total_frames - off));
             if (n < 0) {
+                if (self.stop.load(.acquire)) return;
                 // Underrun/error: try to recover and retry the same chunk.
                 if (snd_pcm_recover(self.pcm, @intCast(n), 1) < 0) return;
                 continue;
@@ -793,8 +831,19 @@ const Alsa = struct {
         return null; // snd_pcm_delay would need error/xrun handling; callers keep their estimate
     }
 
+    /// libasound's `snd_pcm_t` is not thread-safe, so an in-flight blocking `snd_pcm_writei`
+    /// cannot be cancelled from another thread safely. We still mark `stop` so subsequent
+    /// writes return immediately and `close()` uses `snd_pcm_drop` instead of `snd_pcm_drain`.
+    fn interrupt(self: *Alsa) void {
+        self.stop.store(true, .release);
+    }
+
     fn close(self: *Alsa) void {
-        _ = snd_pcm_drain(self.pcm);
+        if (self.stop.load(.acquire)) {
+            _ = snd_pcm_drop(self.pcm);
+        } else {
+            _ = snd_pcm_drain(self.pcm);
+        }
         _ = snd_pcm_close(self.pcm);
     }
 };
@@ -854,6 +903,7 @@ extern fn zicro_pw_open_capture(rate: u32, channels: u16) ?*anyopaque;
 extern fn zicro_pw_write(pw: *anyopaque, src: [*]const f32, frames: usize) c_int;
 extern fn zicro_pw_read(pw: *anyopaque, dst: [*]f32, frames: usize) usize;
 extern fn zicro_pw_delay_frames(pw: *anyopaque) u32;
+extern fn zicro_pw_interrupt(pw: *anyopaque) void;
 extern fn zicro_pw_close(pw: *anyopaque) void;
 extern fn zicro_pw_set_app_id(id: [*:0]const u8) void;
 
@@ -871,6 +921,9 @@ const PipeWireOut = struct {
     }
     fn latencyFrames(self: *const PipeWireOut) ?u32 {
         return zicro_pw_delay_frames(self.handle);
+    }
+    fn interrupt(self: *PipeWireOut) void {
+        zicro_pw_interrupt(self.handle);
     }
     fn close(self: *PipeWireOut) void {
         zicro_pw_close(self.handle);
@@ -916,6 +969,12 @@ const LinuxOut = union(enum) {
             .alsa => |*a| a.latencyFrames(),
         };
     }
+    fn interrupt(self: *LinuxOut) void {
+        switch (self.*) {
+            .pw => |*p| p.interrupt(),
+            .alsa => |*a| a.interrupt(),
+        }
+    }
     fn close(self: *LinuxOut) void {
         switch (self.*) {
             .pw => |*p| p.close(),
@@ -954,6 +1013,9 @@ test "device out compiles and plays into the null/real backend without error" {
     var block = try AudioBlock.init(std.testing.allocator, 48_000, 2, &@as([512]f32, @splat(0.0)));
     defer block.deinit();
     dev.play(&block);
+    dev.interrupt();
+    // After interrupt(), writes must return immediately without blocking.
+    dev.playRaw(&@as([512]f32, @splat(0.0)));
 }
 
 test "device in compiles and captures from the null/real backend without error" {
