@@ -213,6 +213,8 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
     /// image of the same size (the producer reallocated) needs a new wl_buffer too.
     video_buf_ino: [8]u64 = @splat(0),
     video_pending: std.atomic.Value(bool) = .init(false),
+    /// Number of dmabuf frames actually committed to the video subsurface (window thread).
+    video_commits: std.atomic.Value(u32) = .init(0),
     /// Where the video plane sits (buffer px); null = the window geometry.
     video_area: ?PxRect = null,
     /// Where the last dmabuf frame landed (buffer px), null while no plane is up.
@@ -1526,6 +1528,11 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
         return self.video_pending.load(.acquire);
     }
 
+    /// Number of dmabuf frames actually committed on the video subsurface so far. Any thread.
+    pub fn videoFramesShown(self: *const Window) u32 {
+        return self.video_commits.load(.acquire);
+    }
+
     /// Window-thread half of `presentDmabufPlanes`. True when a frame was committed.
     fn processVideo(self: *Window) bool {
         if (!self.configured) return false;
@@ -1592,6 +1599,7 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
         const cb = vs.frame();
         cb.setListener(&video_frame_listener, self);
         vs.commit();
+        _ = self.video_commits.fetchAdd(1, .release);
         return true;
     }
 

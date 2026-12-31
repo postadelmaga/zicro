@@ -429,6 +429,11 @@ pub const Window = struct {
         return self.mailbox.framesTaken();
     }
 
+    /// Number of dmabuf frames actually committed by the window thread so far. Any thread.
+    pub fn videoFramesShown(self: *const Window) u32 {
+        return self.inner.videoFramesShown();
+    }
+
     /// Block until the window thread consumes the pending staged RGBA frame (or
     /// `timeout_ms` elapses, or the window closes). Returns true immediately when no
     /// frame is pending or on non-Linux targets. Any thread.

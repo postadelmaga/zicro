@@ -389,6 +389,10 @@ pub const Window = struct {
         return self.mailbox.framesTaken();
     }
 
+    pub fn videoFramesShown(_: *const Window) u32 {
+        return 0;
+    }
+
     pub fn waitFrameTaken(self: *Window, timeout_ms: u32) bool {
         return self.mailbox.waitTaken(timeout_ms);
     }

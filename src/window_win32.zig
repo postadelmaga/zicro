@@ -730,6 +730,10 @@ pub const Window = if (builtin.os.tag != .windows) struct {} else struct {
     pub fn videoBusy(_: *const Window) bool {
         return false;
     }
+
+    pub fn videoFramesShown(_: *const Window) u32 {
+        return 0;
+    }
     /// No video plane here: no slot is ever free (`presentDmabuf` returns false).
     pub fn videoSlotFree(_: *Window, _: u8) bool {
         return false;
