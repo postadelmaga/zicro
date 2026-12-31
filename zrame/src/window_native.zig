@@ -788,6 +788,7 @@ pub const Window = struct {
 
     fn innerBeforeCompose(win: *Inner, user: ?*anyopaque) void {
         const self = from(win, user);
+        if (self.opts.on_before_compose) |cb| cb(self, self.opts.user);
         self.syncGeometry();
         // The frame's rect is known only after the swap: a new frame damages the union
         // of its old and new rect (a shrinking frame uncovers a border to clean).
@@ -839,24 +840,34 @@ pub const Window = struct {
             return;
         }
         const stale = self.decor_dirty or self.decor.len != pixels.len or self.decor_scale != self.scaleFactor();
+        if (stale) self.repaintDecor(bw, bh) catch return;
         if (region != null and !stale) {
             const r0 = region.?;
             const x1 = @min(bw, r0.x +| r0.w);
             const y1 = @min(bh, r0.y +| r0.h);
             if (r0.x >= x1 or r0.y >= y1) return;
-            const r = Rect{ .x = r0.x, .y = r0.y, .w = x1 - r0.x, .h = y1 - r0.y };
-            var y: u32 = r.y;
-            while (y < r.y + r.h) : (y += 1) {
-                const off = @as(usize, y) * bw + r.x;
-                @memcpy(pixels[off .. off + r.w], self.decor[off .. off + r.w]);
+            _ = canvas.setClip(r0.x, r0.y, x1 - r0.x, y1 - r0.y);
+        }
+        const cr = self.contentRect();
+        const fa = self.frameArea();
+        const front = &self.mailbox.front;
+        // Single-pass chrome + frame when nothing draws in between (`video_rect == null`
+        // and `on_draw == null`) and the staged frame has contiguous rows.
+        if (self.inner.video_rect == null and self.opts.on_draw == null and front.width > 0 and front.width <= fa.w) {
+            chrome.composeContentOver(&canvas, self.decor, cr, fa, front, self.paintStyle(), &self.panels, self.host());
+            return;
+        }
+        if (canvas.clip) |c| {
+            var y: u32 = c.y0;
+            while (y < c.y1) : (y += 1) {
+                const off = @as(usize, y) * bw + c.x0;
+                @memcpy(pixels[off .. off + (c.x1 - c.x0)], self.decor[off .. off + (c.x1 - c.x0)]);
             }
-            _ = canvas.setClip(r.x, r.y, r.w, r.h);
         } else {
-            if (stale) self.repaintDecor(bw, bh) catch return;
             @memcpy(pixels, self.decor);
         }
         self.eraseVideoHole(&canvas);
-        chrome.composeContent(&canvas, self.contentRect(), self.frameArea(), &self.mailbox.front, self.paintStyle(), &self.panels, self.host(), self.opts.on_draw, self.opts.user);
+        chrome.composeContent(&canvas, cr, fa, front, self.paintStyle(), &self.panels, self.host(), self.opts.on_draw, self.opts.user);
     }
 
     /// The dmabuf video plane sits UNDER the window: make the window transparent over

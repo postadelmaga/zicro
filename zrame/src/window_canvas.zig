@@ -573,6 +573,7 @@ pub const Window = struct {
         // Panels animate on the frame clock (the loop is a steady ~60 Hz).
         _ = self.panels.tick(0.016, self.host());
         self.mailbox.swap();
+        if (self.opts.on_before_compose) |cb| cb(self, self.opts.user);
         const style = self.paintStyle();
         const cr = self.contentRect();
         const fa = self.frameArea();

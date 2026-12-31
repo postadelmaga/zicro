@@ -180,6 +180,10 @@ pub const Options = struct {
     // reference doc) and its signature, with zrame's `*Window`; `checkCallbackParity`
     // below fails the build if the two drift. Only what zrame changes is noted here.
 
+    /// Called on the window thread right before composition (before damage and chrome
+    /// cache checks), so apps can update window style without installing an `on_draw`
+    /// callback.
+    on_before_compose: ?*const fn (window: *Window, user: ?*anyopaque) void = null,
     /// Paints app content on the canvas, after the chrome and before any staged frame.
     /// `content` is the content rect in canvas pixels (unsigned: zrame's `Rect`).
     on_draw: ?*const fn (canvas: *paint.Canvas, content: Rect, user: ?*anyopaque) void = null,

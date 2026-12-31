@@ -893,6 +893,202 @@ pub const Canvas = struct {
         return packPremul(pr, pg, pb, pa);
     }
 
+    /// Single-pass composition of straight-alpha RGBA `src` over a premultiplied ARGB8888
+    /// `bg` buffer into `self.pixels`: skips pre-copying `bg` into `self.pixels` over the
+    /// flat interior where every rounded-rect mask is saturated at 1. Outside the flat
+    /// interior (rounded edges, corners, margins outside the frame rect) it copies `bg`
+    /// into `self.pixels` and runs the same masked SDF blend as `blitRgba`.
+    /// Byte-identical to copying `bg` into `self.pixels` (within `self.clip`) followed by
+    /// `blitRgba`.
+    pub fn blitRgbaOver(
+        self: *Canvas,
+        bg: []const u32,
+        dst_x: u32,
+        dst_y: u32,
+        src: []const u8,
+        src_w: u32,
+        src_h: u32,
+        style: Style,
+    ) void {
+        std.debug.assert(self.gl == null);
+        std.debug.assert(bg.len == self.pixels.len);
+
+        const cx0: u32 = if (self.clip) |c| @min(c.x0, self.width) else 0;
+        const cy0: u32 = if (self.clip) |c| @min(c.y0, self.height) else 0;
+        const cx1: u32 = if (self.clip) |c| @min(c.x1, self.width) else self.width;
+        const cy1: u32 = if (self.clip) |c| @min(c.y1, self.height) else self.height;
+        if (cx0 >= cx1 or cy0 >= cy1) return;
+
+        const m: f32 = @floatFromInt(style.margin);
+        const pw = @as(f32, @floatFromInt(self.width)) - 2.0 * m;
+        const ph = @as(f32, @floatFromInt(self.height)) - 2.0 * m;
+        const dx_f: f32 = @floatFromInt(dst_x);
+        const dy_f: f32 = @floatFromInt(dst_y);
+        const sw_f: f32 = @floatFromInt(src_w);
+        const sh_f: f32 = @floatFromInt(src_h);
+
+        const trivial = style.margin == 0 and style.corner_radius == 0 and style.content_radius == 0 and
+            style.content_fade_width == 0 and style.corner_fade_width == 0 and style.border_anim_width == 0;
+
+        const guard = @max(
+            @max(style.corner_radius, style.content_radius),
+            @max(@max(style.content_fade_width, style.corner_fade_width), style.border_anim_width),
+        ) + 1.0;
+        const flat_px0 = m + guard;
+        const flat_px1 = m + pw - guard;
+        const flat_py0 = m + guard;
+        const flat_py1 = m + ph - guard;
+        const flat_cx0 = dx_f + guard;
+        const flat_cx1 = dx_f + sw_f - guard;
+        const flat_cy0 = dy_f + guard;
+        const flat_cy1 = dy_f + sh_f - guard;
+
+        const frame_x0 = @max(cx0, dst_x);
+        const frame_y0 = @max(cy0, dst_y);
+        const frame_x1 = @min(cx1, dst_x +| src_w);
+        const frame_y1 = @min(cy1, dst_y +| src_h);
+
+        var fx0: u32 = frame_x1;
+        var fx1: u32 = frame_x1;
+        var fy0: u32 = frame_y1;
+        var fy1: u32 = frame_y1;
+        if (frame_x0 < frame_x1 and frame_y0 < frame_y1) {
+            if (trivial) {
+                fx0 = frame_x0;
+                fx1 = frame_x1;
+                fy0 = frame_y0;
+                fy1 = frame_y1;
+            } else if (style.border_anim_width == 0.0) {
+                const gx0: u32 = @intFromFloat(@max(0.0, @ceil(@max(flat_px0, flat_cx0) - 0.5)));
+                const gx1: u32 = @intFromFloat(@max(0.0, @floor(@min(flat_px1, flat_cx1) - 0.5) + 1.0));
+                const gy0: u32 = @intFromFloat(@max(0.0, @ceil(@max(flat_py0, flat_cy0) - 0.5)));
+                const gy1: u32 = @intFromFloat(@max(0.0, @floor(@min(flat_py1, flat_cy1) - 0.5) + 1.0));
+                if (gx0 < gx1 and gy0 < gy1) {
+                    fx0 = @max(frame_x0, gx0);
+                    fx1 = @min(frame_x1, gx1);
+                    fy0 = @max(frame_y0, gy0);
+                    fy1 = @min(frame_y1, gy1);
+                }
+            }
+        }
+        if (fx0 >= fx1 or fy0 >= fy1) {
+            var y: u32 = cy0;
+            while (y < cy1) : (y += 1) {
+                const off = @as(usize, y) * self.width + cx0;
+                @memcpy(self.pixels[off .. off + (cx1 - cx0)], bg[off .. off + (cx1 - cx0)]);
+            }
+            self.blitRgba(dst_x, dst_y, src, src_w, src_h, style);
+            return;
+        }
+
+        // 1. Copy bg for top band [cy0..fy0) and bottom band [fy1..cy1).
+        {
+            var y: u32 = cy0;
+            while (y < fy0) : (y += 1) {
+                const off = @as(usize, y) * self.width + cx0;
+                @memcpy(self.pixels[off .. off + (cx1 - cx0)], bg[off .. off + (cx1 - cx0)]);
+            }
+            y = fy1;
+            while (y < cy1) : (y += 1) {
+                const off = @as(usize, y) * self.width + cx0;
+                @memcpy(self.pixels[off .. off + (cx1 - cx0)], bg[off .. off + (cx1 - cx0)]);
+            }
+        }
+
+        // 2. Middle band [fy0..fy1): copy left/right bg margins, single-pass flat interior.
+        const n_flat: usize = fx1 - fx0;
+        const src_x_off: usize = @as(usize, fx0 - dst_x) * 4;
+        const left_w: usize = fx0 - cx0;
+        const right_w: usize = cx1 - fx1;
+        {
+            var y: u32 = fy0;
+            while (y < fy1) : (y += 1) {
+                const row_off = @as(usize, y) * self.width;
+                const dst_row = self.pixels[row_off..][0..self.width];
+                const bg_row = bg[row_off..][0..self.width];
+                if (left_w > 0) @memcpy(dst_row[cx0..fx0], bg_row[cx0..fx0]);
+                const sy: usize = y - dst_y;
+                const src_row = src[sy * @as(usize, src_w) * 4 ..][src_x_off .. src_x_off + n_flat * 4];
+                blitSpanOverBg(dst_row[fx0..fx1], bg_row[fx0..fx1], src_row);
+                if (right_w > 0) @memcpy(dst_row[fx1..cx1], bg_row[fx1..cx1]);
+            }
+        }
+
+        // 3. Masked border strips of the frame outside [fx0..fx1) x [fy0..fy1).
+        const saved_clip = self.clip;
+        defer self.clip = saved_clip;
+        if (frame_y0 < fy0) {
+            self.clip = .{ .x0 = frame_x0, .y0 = frame_y0, .x1 = frame_x1, .y1 = fy0 };
+            self.blitRgba(dst_x, dst_y, src, src_w, src_h, style);
+        }
+        if (fy1 < frame_y1) {
+            self.clip = .{ .x0 = frame_x0, .y0 = fy1, .x1 = frame_x1, .y1 = frame_y1 };
+            self.blitRgba(dst_x, dst_y, src, src_w, src_h, style);
+        }
+        if (frame_x0 < fx0) {
+            self.clip = .{ .x0 = frame_x0, .y0 = fy0, .x1 = fx0, .y1 = fy1 };
+            self.blitRgba(dst_x, dst_y, src, src_w, src_h, style);
+        }
+        if (fx1 < frame_x1) {
+            self.clip = .{ .x0 = fx1, .y0 = fy0, .x1 = frame_x1, .y1 = fy1 };
+            self.blitRgba(dst_x, dst_y, src, src_w, src_h, style);
+        }
+    }
+
+    /// Single-pass straight-alpha RGBA "over" a premultiplied ARGB8888 background row
+    /// with all masks saturated at 1: opaque runs skip reading `bg`, transparent runs
+    /// copy `bg`, mixed binary `0/255` runs (text/code/tables) use a branchless SIMD
+    /// select, and true semi-transparent pixels use the same f32 blend as `pixelOver`.
+    fn blitSpanOverBg(dst: []u32, bg: []const u32, src: []const u8) void {
+        var i: usize = 0;
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            const V = @Vector(8, u32);
+            while (i + 8 <= dst.len) : (i += 8) {
+                const v: V = @bitCast(src[i * 4 ..][0..32].*);
+                const a = v >> @splat(24);
+                const is_opaque = a == @as(V, @splat(255));
+                if (@reduce(.And, is_opaque)) {
+                    const sw = (v & @as(V, @splat(0xFF00FF00))) |
+                        ((v & @as(V, @splat(0xFF))) << @splat(16)) |
+                        ((v >> @splat(16)) & @as(V, @splat(0xFF)));
+                    dst[i..][0..8].* = @as([8]u32, sw);
+                    continue;
+                }
+                const is_zero = a == @as(V, @splat(0));
+                if (@reduce(.And, is_zero)) {
+                    dst[i..][0..8].* = bg[i..][0..8].*;
+                    continue;
+                }
+                if (@reduce(.And, is_opaque | is_zero)) {
+                    const sw = (v & @as(V, @splat(0xFF00FF00))) |
+                        ((v & @as(V, @splat(0xFF))) << @splat(16)) |
+                        ((v >> @splat(16)) & @as(V, @splat(0xFF)));
+                    const bg_v: V = bg[i..][0..8].*;
+                    dst[i..][0..8].* = @as([8]u32, @select(u32, is_opaque, sw, bg_v));
+                    continue;
+                }
+                for (0..8) |k| dst[i + k] = pixelOverBg(bg[i + k], src[(i + k) * 4 ..][0..4]);
+            }
+        }
+        while (i < dst.len) : (i += 1) dst[i] = pixelOverBg(bg[i], src[i * 4 ..][0..4]);
+    }
+
+    fn pixelOverBg(bg_px: u32, sp: *const [4]u8) u32 {
+        if (sp[3] == 0) return bg_px;
+        if (sp[3] == 255) {
+            return 0xFF000000 | (@as(u32, sp[0]) << 16) | (@as(u32, sp[1]) << 8) | @as(u32, sp[2]);
+        }
+        const sa = @as(f32, @floatFromInt(sp[3])) / 255.0;
+        const dr, const dg, const db, const da = unpackPremul(bg_px);
+        const inv = 1.0 - sa;
+        return packPremul(
+            @as(f32, @floatFromInt(sp[0])) / 255.0 * sa + dr * inv,
+            @as(f32, @floatFromInt(sp[1])) / 255.0 * sa + dg * inv,
+            @as(f32, @floatFromInt(sp[2])) / 255.0 * sa + db * inv,
+            sa + da * inv,
+        );
+    }
+
     /// Blit straight-alpha RGBA pixels (zicro's `media.Frame` layout) into the canvas
     /// at `(dst_x, dst_y)`, premultiplying and source-over compositing as it goes,
     /// clipped to both the canvas and a rounded-rect mask matching the panel.
@@ -2196,4 +2392,105 @@ test "blitRgba: the bulk span path matches the per-pixel blend, opaque runs and 
     var c1 = Canvas.init(&one, 1, 1);
     c1.blitRgba(0, 0, &.{ 255, 0, 0, 255 }, 1, 1, flat);
     try std.testing.expectEqual(@as(u32, 0xFFFF0000), one[0]);
+}
+
+test "blitRgbaOver: byte-identical to copy + blitRgba across alpha modes, clips and corners" {
+    const gpa = std.testing.allocator;
+    const W: u32 = 80;
+    const H: u32 = 64;
+    const n = @as(usize, W) * H;
+
+    const bg = try gpa.alloc(u32, n);
+    defer gpa.free(bg);
+    const ref = try gpa.alloc(u32, n);
+    defer gpa.free(ref);
+    const got = try gpa.alloc(u32, n);
+    defer gpa.free(got);
+
+    // Deterministic source covering opaque runs, transparent runs, mixed binary 0/255
+    // chunks (like text glyphs), and semi-transparent pixels.
+    const src = try gpa.alloc(u8, n * 4);
+    defer gpa.free(src);
+    for (0..H) |y| {
+        for (0..W) |x| {
+            const idx = (y * W + x) * 4;
+            const a: u8 = switch (y % 4) {
+                0 => 255, // all opaque
+                1 => 0, // all transparent
+                2 => if (((x + y) & 1) == 0) 255 else 0, // binary mixed 0/255
+                else => @intCast((x * 13 + y * 7) % 256), // semi-transparent + extremes
+            };
+            src[idx] = @intCast((x * 3 + y) & 0xFF);
+            src[idx + 1] = @intCast((y * 5 + 31) & 0xFF);
+            src[idx + 2] = @intCast(((x ^ y) * 9) & 0xFF);
+            src[idx + 3] = a;
+        }
+    }
+
+    const styles = [_]Style{
+        Style.fluent(),
+        Style.carbon(),
+        .{ .margin = 0, .corner_radius = 0, .content_radius = 0 },
+        blk: {
+            var s = Style.fluent();
+            s.margin = 0;
+            s.content_radius = 12;
+            s.content_fade_width = 6;
+            s.corner_fade_width = 8;
+            break :blk s;
+        },
+        blk: {
+            var s = Style.fluent();
+            s.border_anim_width = 6;
+            break :blk s;
+        },
+    };
+
+    const ClipCase = ?struct { x: u32, y: u32, w: u32, h: u32 };
+    const clips = [_]ClipCase{
+        null,
+        .{ .x = 20, .y = 18, .w = 40, .h = 28 }, // flat interior only
+        .{ .x = 0, .y = 0, .w = 18, .h = 18 }, // top-left rounded corner
+        .{ .x = 60, .y = 44, .w = 20, .h = 20 }, // bottom-right corner
+        .{ .x = 6, .y = 10, .w = 68, .h = 44 }, // straddling border + interior
+    };
+
+    const FrameCase = struct { dx: u32, dy: u32, fw: u32, fh: u32 };
+    const frames = [_]FrameCase{
+        .{ .dx = 0, .dy = 0, .fw = W, .fh = H }, // full canvas
+        .{ .dx = 12, .dy = 8, .fw = 56, .fh = 48 }, // smaller centered frame
+    };
+
+    for (styles) |style| {
+        @memset(bg, 0);
+        var bg_c = Canvas.init(bg, W, H);
+        bg_c.drawChrome(style);
+
+        for (frames) |fc| {
+            const sub_src = src[0 .. @as(usize, fc.fw) * fc.fh * 4];
+            for (clips) |cl| {
+                // Sentinel outside clip must remain untouched in both outputs.
+                @memset(ref, 0xCAFEBABE);
+                @memset(got, 0xCAFEBABE);
+
+                var c_ref = Canvas.init(ref, W, H);
+                var c_got = Canvas.init(got, W, H);
+                if (cl) |r| {
+                    var y: u32 = r.y;
+                    while (y < r.y + r.h) : (y += 1) {
+                        const off = @as(usize, y) * W + r.x;
+                        @memcpy(ref[off .. off + r.w], bg[off .. off + r.w]);
+                    }
+                    _ = c_ref.setClip(r.x, r.y, r.w, r.h);
+                    _ = c_got.setClip(r.x, r.y, r.w, r.h);
+                } else {
+                    @memcpy(ref, bg);
+                }
+                c_ref.blitRgba(fc.dx, fc.dy, sub_src, fc.fw, fc.fh, style);
+                c_got.blitRgbaOver(bg, fc.dx, fc.dy, sub_src, fc.fw, fc.fh, style);
+
+                try std.testing.expectEqualSlices(u32, ref, got);
+            }
+        }
+    }
 }

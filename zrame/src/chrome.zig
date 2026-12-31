@@ -366,6 +366,40 @@ pub fn appOrigin(content: Rect, front: *const Staged) struct { x: f32, y: f32 } 
     return .{ .x = @floatFromInt(content.x), .y = @floatFromInt(content.y) };
 }
 
+/// Single-pass `composeContent` when there is no `on_draw` callback and no video hole:
+/// composites `front` directly over `bg` (`decor`) without pre-copying `bg` into the
+/// destination slot, then draws the definition ring and panel stack on top.
+pub fn composeContentOver(
+    canvas: *paint.Canvas,
+    bg: []const u32,
+    content: Rect,
+    frame_area: Rect,
+    front: *const Staged,
+    style: paint.Style,
+    panels: *plugin.Registry,
+    host: plugin.Host,
+) void {
+    const fw = @min(front.width, frame_area.w);
+    const fh = @min(front.height, frame_area.h);
+    const origin = frameOrigin(frame_area, front.width, front.height);
+    canvas.blitRgbaOver(bg, origin.x, origin.y, front.pixels[0 .. @as(usize, fw) * fh * 4], fw, fh, style);
+
+    if (style.edge_ring_alpha > 0.0 and content.w > 0 and content.h > 0) {
+        canvas.strokeRoundedRectGradient(
+            @floatFromInt(content.x),
+            @floatFromInt(content.y),
+            @floatFromInt(content.w),
+            @floatFromInt(content.h),
+            style.content_radius,
+            1.0,
+            paint.Color.rgba(255, 255, 255, style.edge_ring_alpha),
+            paint.Color.rgba(0, 0, 0, style.edge_ring_alpha * 2.0),
+        );
+    }
+
+    panels.draw(canvas, host);
+}
+
 /// Composite the app content into a canvas whose background the backend has already filled:
 /// the `on_draw` overlay (over the whole `content`), then the newest `front` frame centered
 /// in `frame_area` — the content minus any gutter the app reserved for its own overlay, so
