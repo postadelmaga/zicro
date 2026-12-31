@@ -739,6 +739,8 @@ pub const Canvas = struct {
     /// Anti-aliased ring of `width` px hugging the rounded rect `(x,y,w,h)` from the
     /// inside, color lerped from `top` (y = top edge) to `bottom`. Only the pixels of
     /// the edge band are visited (~perimeter × band), so it is cheap even full-frame.
+    /// Honors `clip`: a partial recompose repaints the background only inside it, so a
+    /// ring drawn outside would blend over itself and brighten at every partial frame.
     pub fn strokeRoundedRectGradient(self: *Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, top: Color, bottom: Color) void {
         if (w <= 0 or h <= 0 or width <= 0) return;
         // Only pixels that can carry ring coverage are visited: a `width+1.5` strip along
@@ -751,8 +753,9 @@ pub const Canvas = struct {
         const y1: i64 = @intFromFloat(@ceil(y + h));
         const eb: i64 = @intFromFloat(@ceil(edge_band));
         const cb: i64 = @intFromFloat(@ceil(corner));
-        var py: i64 = @max(0, y0);
-        const py_end: i64 = @min(@as(i64, @intCast(self.height)), y1);
+        const lim = self.clipBounds(0, 0, self.width, self.height);
+        var py: i64 = @max(lim[1], y0);
+        const py_end: i64 = @min(@as(i64, lim[3]), y1);
         while (py < py_end) : (py += 1) {
             const fy = @as(f32, @floatFromInt(py)) + 0.5;
             const t = std.math.clamp((fy - y) / h, 0.0, 1.0);
@@ -772,8 +775,8 @@ pub const Canvas = struct {
                 spans = .{ .{ x0, x0 + cb }, .{ x1 - cb, x1 } };
             }
             for (spans) |sp| {
-                var px: i64 = @max(0, sp[0]);
-                const px_end: i64 = @min(@as(i64, @intCast(self.width)), sp[1]);
+                var px: i64 = @max(lim[0], sp[0]);
+                const px_end: i64 = @min(@as(i64, lim[2]), sp[1]);
                 while (px < px_end) : (px += 1) {
                     const fx = @as(f32, @floatFromInt(px)) + 0.5;
                     const d = roundedRectSdf(fx, fy, x, y, w, h, radius);
@@ -2346,6 +2349,24 @@ test "overColorU8 (integer fast path used by blitImage) tracks the overColor flo
         }
     }
     try std.testing.expect(max_diff <= 2); // ≤2/255 rounding error vs. the float reference
+}
+
+test "strokeRoundedRectGradient honors the clip: a partial repaint matches the full one" {
+    const W = 40;
+    const H = 30;
+    const bg: u32 = 0xFF101014;
+    const top = Color.rgba(255, 255, 255, 0.1);
+    const bottom = Color.rgba(0, 0, 0, 0.2);
+    var full: [W * H]u32 = @splat(bg);
+    var c = Canvas.init(&full, W, H);
+    c.strokeRoundedRectGradient(0, 0, W, H, 8, 1, top, bottom);
+    // Repaint only a corner of an already finished frame, as a damaged region does.
+    var part = full;
+    var p = Canvas.init(&part, W, H);
+    for (0..12) |y| @memset(part[y * W + 25 ..][0..15], bg);
+    _ = p.setClip(25, 0, 15, 12);
+    p.strokeRoundedRectGradient(0, 0, W, H, 8, 1, top, bottom);
+    try std.testing.expectEqualSlices(u32, &full, &part);
 }
 
 test "eraseRoundedRect apre un buco trasparente, bordi sfumati" {
