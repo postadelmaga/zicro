@@ -53,5 +53,6 @@ pub const Widgets = widgets.Widgets;
 pub const EventLoop = runtime.EventLoop;
 
 test {
+    _ = @import("chrome.zig");
     @import("std").testing.refAllDecls(@This());
 }

@@ -13,6 +13,7 @@
 //! opaque fill), calls `composeContent`, and hands the buffer back.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zicro = @import("zicro");
 const paint = zicro.paint;
 const plugin = @import("plugin.zig");
@@ -182,27 +183,118 @@ pub const FrameMailbox = struct {
     lock: SpinLock = .{},
     staged: Staged = .{},
     front: Staged = .{},
+    /// Monotonic count of staged frames consumed by the window thread (`swap`).
+    taken: std.atomic.Value(u32) = .init(0),
+    /// Futex state for `waitTaken`: 0 = idle/taken, 1 = unconsumed staged frame, 2 = closed.
+    wait_state: std.atomic.Value(u32) = .init(0),
+    /// Active threads parked inside `waitTaken` (gates the futex wake syscall).
+    waiters: std.atomic.Value(u32) = .init(0),
 
     pub fn deinit(self: *FrameMailbox, gpa: std.mem.Allocator) void {
+        self.cancelWaiters();
         self.staged.deinit(gpa);
         self.front.deinit(gpa);
         self.* = .{};
     }
 
     pub fn stage(self: *FrameMailbox, gpa: std.mem.Allocator, width: u32, height: u32, rgba: []const u8) bool {
-        return stageFrame(gpa, &self.lock, &self.staged, width, height, rgba);
+        return self.stageRegion(gpa, width, height, rgba, null);
     }
 
     pub fn stageRegion(self: *FrameMailbox, gpa: std.mem.Allocator, width: u32, height: u32, rgba: []const u8, dirty: ?Rect) bool {
-        return stageFrameRegion(gpa, &self.lock, &self.staged, width, height, rgba, dirty);
+        const need = @as(usize, width) * @as(usize, height) * 4;
+        if (rgba.len < need) return false;
+        self.lock.lock();
+        defer self.lock.unlock();
+        const same_size = self.staged.width == width and self.staged.height == height;
+        self.staged.dirty = if (self.staged.fresh) blk: {
+            const prev = self.staged.dirty orelse break :blk null;
+            const cur = dirty orelse break :blk null;
+            break :blk if (same_size) plugin.unionOf(prev, cur) else null;
+        } else dirty;
+        self.staged.pixels.clearRetainingCapacity();
+        self.staged.pixels.appendSlice(gpa, rgba[0..need]) catch {
+            self.staged.width = 0;
+            self.staged.height = 0;
+            self.staged.fresh = false;
+            return false;
+        };
+        self.staged.width = width;
+        self.staged.height = height;
+        self.staged.fresh = true;
+        if (self.wait_state.load(.acquire) != 2) self.wait_state.store(1, .release);
+        return true;
     }
 
     pub fn swap(self: *FrameMailbox) void {
-        swapFront(&self.lock, &self.staged, &self.front);
+        var need_wake = false;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (self.staged.fresh) {
+                std.mem.swap(Staged, &self.staged, &self.front);
+                self.staged.fresh = false;
+                _ = self.taken.fetchAdd(1, .release);
+                if (self.wait_state.load(.acquire) != 2) {
+                    self.wait_state.store(0, .seq_cst);
+                }
+                need_wake = self.waiters.load(.seq_cst) != 0;
+            }
+        }
+        if (need_wake) wakeFutex(&self.wait_state);
     }
 
     pub fn isFresh(self: *const FrameMailbox) bool {
         return self.staged.fresh;
+    }
+
+    /// Number of staged frames taken by the window thread so far. Safe from any thread.
+    pub fn framesTaken(self: *const FrameMailbox) u32 {
+        return self.taken.load(.acquire);
+    }
+
+    /// Block until the window thread consumes the pending staged frame (or `timeout_ms`
+    /// elapses, or the window closes). Returns true immediately when no frame is pending,
+    /// when closing, and on non-Linux targets.
+    pub fn waitTaken(self: *FrameMailbox, timeout_ms: u32) bool {
+        if (self.wait_state.load(.acquire) != 1) return true;
+        if (comptime builtin.os.tag != .linux) return true;
+        const deadline = monotonicNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
+        _ = self.waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.waiters.fetchSub(1, .release);
+        while (true) {
+            if (self.wait_state.load(.seq_cst) != 1) return true;
+            const now = monotonicNs();
+            if (now >= deadline) return self.wait_state.load(.acquire) != 1;
+            const rem = deadline - now;
+            var ts = std.os.linux.timespec{
+                .sec = @intCast(rem / std.time.ns_per_s),
+                .nsec = @intCast(rem % std.time.ns_per_s),
+            };
+            _ = std.os.linux.futex_4arg(&self.wait_state.raw, .{ .cmd = .WAIT, .private = true }, 1, &ts);
+        }
+    }
+
+    /// Permanently unblock any thread waiting in `waitTaken` (window close / teardown).
+    pub fn cancelWaiters(self: *FrameMailbox) void {
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            self.wait_state.store(2, .seq_cst);
+        }
+        wakeFutex(&self.wait_state);
+    }
+
+    fn wakeFutex(atom: *std.atomic.Value(u32)) void {
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.futex_3arg(&atom.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+        }
+    }
+
+    fn monotonicNs() u64 {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 };
 
@@ -303,4 +395,41 @@ pub fn composeContent(
     // Panels (title bar, scrollbars, context menu, plugins) composite last, on top of both
     // the app content and any video frame.
     panels.draw(canvas, host);
+}
+
+test "FrameMailbox: framesTaken and waitTaken wake on swap and cancelWaiters" {
+    const gpa = std.testing.allocator;
+    var mb: FrameMailbox = .{};
+    defer mb.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 0), mb.framesTaken());
+    try std.testing.expect(mb.waitTaken(5));
+
+    const px: [16]u8 = @splat(255);
+    try std.testing.expect(mb.stage(gpa, 2, 2, &px));
+
+    // Pending frame times out when nobody swaps (on Linux).
+    if (comptime builtin.os.tag == .linux) {
+        try std.testing.expect(!mb.waitTaken(2));
+    }
+
+    // Swapping from another thread wakes waitTaken and increments framesTaken.
+    const Swapper = struct {
+        fn run(m: *FrameMailbox) void {
+            m.swap();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Swapper.run, .{&mb});
+    try std.testing.expect(mb.waitTaken(200));
+    t.join();
+    try std.testing.expectEqual(@as(u32, 1), mb.framesTaken());
+
+    // Swapping with nothing fresh does not increment framesTaken.
+    mb.swap();
+    try std.testing.expectEqual(@as(u32, 1), mb.framesTaken());
+
+    // cancelWaiters permanently unblocks pending waits.
+    try std.testing.expect(mb.stage(gpa, 2, 2, &px));
+    mb.cancelWaiters();
+    try std.testing.expect(mb.waitTaken(2));
 }

@@ -201,12 +201,16 @@ pub const Window = struct {
     /// The event loop. macOS: blocks until the window closes. Web: returns at once, the
     /// page's rAF drives the frames. Android: runs the activity's looper.
     pub fn run(self: *Window) !void {
+        defer if (is_cocoa) {
+            self.closed = true;
+            self.mailbox.cancelWaiters();
+        };
         try self.inner.run();
-        if (is_cocoa) self.closed = true;
     }
 
     pub fn close(self: *Window) void {
         self.closed = true;
+        self.mailbox.cancelWaiters();
         if (is_cocoa) self.inner.close() else self.inner.requestClose();
     }
 
@@ -374,6 +378,14 @@ pub const Window = struct {
 
     pub fn waitVideoFrame(_: *Window, _: u32) bool {
         return true;
+    }
+
+    pub fn framesTaken(self: *const Window) u32 {
+        return self.mailbox.framesTaken();
+    }
+
+    pub fn waitFrameTaken(self: *Window, timeout_ms: u32) bool {
+        return self.mailbox.waitTaken(timeout_ms);
     }
 
     // The dmabuf video plane is a Wayland path: callers fall back to `presentRgba`.

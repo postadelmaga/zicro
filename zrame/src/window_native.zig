@@ -416,6 +416,18 @@ pub const Window = struct {
         return self.inner.waitVideoFrame(timeout_ms);
     }
 
+    /// Number of staged RGBA frames consumed by the window thread so far. Any thread.
+    pub fn framesTaken(self: *const Window) u32 {
+        return self.mailbox.framesTaken();
+    }
+
+    /// Block until the window thread consumes the pending staged RGBA frame (or
+    /// `timeout_ms` elapses, or the window closes). Returns true immediately when no
+    /// frame is pending or on non-Linux targets. Any thread.
+    pub fn waitFrameTaken(self: *Window, timeout_ms: u32) bool {
+        return self.mailbox.waitTaken(timeout_ms);
+    }
+
     // --- public API: lifecycle -------------------------------------------------------------
 
     /// The event loop: blocks until the window is closed or the connection drops.
@@ -428,18 +440,23 @@ pub const Window = struct {
                 if (self.opts.menu) |items| self.setupMenu(items);
             }
         }
-        defer self.closed = true;
+        defer {
+            self.closed = true;
+            self.mailbox.cancelWaiters();
+        }
         try self.inner.run();
     }
 
     pub fn close(self: *Window) void {
         self.closed = true;
+        self.mailbox.cancelWaiters();
         self.inner.close();
     }
 
     /// Thread-safe `close`.
     pub fn requestClose(self: *Window) void {
         self.closed = true;
+        self.mailbox.cancelWaiters();
         self.inner.requestClose();
     }
 
