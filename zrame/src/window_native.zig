@@ -368,6 +368,10 @@ pub const Window = struct {
         self.inner.hideVideo();
     }
 
+    pub fn releaseVideoSlots(self: *Window, slot_mask: u8) void {
+        self.inner.releaseVideoSlots(slot_mask);
+    }
+
     pub fn presentDmabuf(self: *Window, slot: u8, fd: i32, width: u32, height: u32, stride: u32, fourcc: u32, modifier: u64) bool {
         return self.inner.presentDmabuf(slot, fd, width, height, stride, fourcc, modifier);
     }

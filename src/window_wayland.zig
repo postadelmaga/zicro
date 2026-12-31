@@ -174,6 +174,10 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
     pending_clip: ?[]u8 = null,
     staged_dma: ?StagedDma = null,
     pending_hide_video: std.atomic.Value(bool) = .init(false),
+    /// Bitmask of `video_buffers[0..8]` slots whose cached `wl_buffer` handles must
+    /// be destroyed on the window thread (`releaseVideoSlots`), dropping the
+    /// compositor's dmabuf references without affecting other slots.
+    pending_release_video_slots: std.atomic.Value(u8) = .init(0),
     pending_toggle_visible: std.atomic.Value(bool) = .init(false),
     /// Unmapped by `setVisible(false)` (hidden to tray).
     hidden: std.atomic.Value(bool) = .init(false),
@@ -814,6 +818,24 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
         self.staged_dma = null;
         self.mutex.unlock();
         self.pending_hide_video.store(true, .release);
+        self.wake();
+    }
+
+    /// Destroy cached dmabuf `wl_buffer` handles for every slot bit set in
+    /// `slot_mask` (bit `i` = slot `i`, 0..7) on the window thread so the
+    /// compositor releases its dmabuf references immediately. Other slots (e.g.
+    /// mpv 4..7 or mesh 0) are untouched. Any thread.
+    pub fn releaseVideoSlots(self: *Window, slot_mask: u8) void {
+        if (slot_mask == 0) return;
+        self.mutex.lock();
+        if (self.staged_dma) |old| {
+            if (old.slot < 8 and (slot_mask & (@as(u8, 1) << @intCast(old.slot))) != 0) {
+                old.closeFds();
+                self.staged_dma = null;
+            }
+        }
+        self.mutex.unlock();
+        _ = self.pending_release_video_slots.fetchOr(slot_mask, .release);
         self.wake();
     }
 
@@ -2317,6 +2339,20 @@ pub const Window = if (builtin.os.tag != .linux) struct {} else struct {
                 self.video_rect = null;
                 self.video_pane = false;
                 self.damageAll();
+            }
+        }
+        const rel_mask = self.pending_release_video_slots.swap(0, .acquire);
+        if (rel_mask != 0) {
+            for (0..self.video_buffers.len) |slot| {
+                if ((rel_mask & (@as(u8, 1) << @intCast(slot))) == 0) continue;
+                if (self.video_buffers[slot]) |b| {
+                    b.destroy();
+                    self.video_buffers[slot] = null;
+                    self.video_buf_sizes[slot] = .{ 0, 0 };
+                    self.video_buf_ino[slot] = 0;
+                    // A destroyed buffer gets no wl_buffer.release; the slot is free.
+                    self.video_held[slot].store(false, .release);
+                }
             }
         }
         const video = self.processVideo();

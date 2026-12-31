@@ -89,6 +89,7 @@ fn verifyWindowBackendContract(comptime W: type) void {
         "videoFramesShown",
         "waitFrameTaken",
         "dmabufAvailable",
+        "releaseVideoSlots",
         "presentDmabufPlanes",
         "presentDmabufPlanesIn",
         "waitFrame",

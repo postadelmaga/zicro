@@ -741,6 +741,8 @@ pub const Window = if (builtin.os.tag != .windows) struct {} else struct {
 
     pub fn hideVideo(_: *Window) void {}
 
+    pub fn releaseVideoSlots(_: *Window, _: u8) void {}
+
     pub fn setVideoArea(_: *Window, _: ?PxRect) void {}
 
     pub fn createPopup(_: *Window, _: window.PopupSpec) !u32 {
