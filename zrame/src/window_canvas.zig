@@ -362,6 +362,11 @@ pub const Window = struct {
         self.presentRgba(width, height, rgba);
     }
 
+    /// Zero-copy buffer handoff into the mailbox (same allocator contract as `window_native`).
+    pub fn presentRgbaSwap(self: *Window, width: u32, height: u32, buf: *[]align(4) u8, _: ?Rect) void {
+        if (self.mailbox.stageSwap(width, height, buf, null) and !is_cocoa) self.inner.requestRedraw();
+    }
+
     /// Keep `px` on the right of the content for the app's own overlay. Window thread.
     pub fn reserveGutter(self: *Window, px: u32) void {
         self.gutter_right = px;

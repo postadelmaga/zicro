@@ -84,6 +84,7 @@ fn verifyWindowBackendContract(comptime W: type) void {
         "contentRect",
         "presentRgba",
         "presentRgbaRegion",
+        "presentRgbaSwap",
         "framesTaken",
         "waitFrameTaken",
         "dmabufAvailable",

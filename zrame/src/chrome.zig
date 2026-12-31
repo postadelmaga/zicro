@@ -100,10 +100,13 @@ pub fn forwardKey(self: anytype, evdev: u32, state: u32) void {
     }
 }
 
-/// The staged/front RGBA frame. `presentRgba` fills `staged`; the window thread swaps it
-/// into `front` before compositing, so per-pixel blitting never runs under the lock.
+/// The staged/front RGBA frame. `presentRgba` fills `staged` (or `presentRgbaSwap` hands
+/// over an aligned buffer); the window thread swaps it into `front` before compositing,
+/// so per-pixel blitting never runs under the lock. `pixels` may be larger than
+/// `width * height * 4` (capacity retained across resizes): readers always slice by
+/// `width` and `height`, never `pixels.len`.
 pub const Staged = struct {
-    pixels: std.ArrayList(u8) = .empty,
+    pixels: []align(4) u8 = &.{},
     width: u32 = 0,
     height: u32 = 0,
     /// Set by `stageFrame`, cleared when `swapFront` moves to front slot.
@@ -113,7 +116,7 @@ pub const Staged = struct {
     dirty: ?Rect = null,
 
     pub fn deinit(self: *Staged, gpa: std.mem.Allocator) void {
-        self.pixels.deinit(gpa);
+        if (self.pixels.len > 0) gpa.free(self.pixels);
         self.* = .{};
     }
 };
@@ -139,6 +142,47 @@ pub fn stageFrame(gpa: std.mem.Allocator, lock: *SpinLock, staged: *Staged, widt
     return stageFrameRegion(gpa, lock, staged, width, height, rgba, null);
 }
 
+fn mergeDirty(staged: *const Staged, width: u32, height: u32, dirty: ?Rect) ?Rect {
+    if (!staged.fresh) return dirty;
+    const same_size = staged.width == width and staged.height == height;
+    const prev = staged.dirty orelse return null;
+    const cur = dirty orelse return null;
+    return if (same_size) plugin.unionOf(prev, cur) else null;
+}
+
+fn stageRegionLocked(gpa: std.mem.Allocator, staged: *Staged, width: u32, height: u32, rgba: []const u8, dirty: ?Rect) bool {
+    const need = @as(usize, width) * @as(usize, height) * 4;
+    if (rgba.len < need) return false;
+    const next_dirty = mergeDirty(staged, width, height, dirty);
+    if (staged.pixels.len < need) {
+        if (staged.pixels.len > 0) gpa.free(staged.pixels);
+        staged.pixels = gpa.alignedAlloc(u8, .@"4", need) catch {
+            staged.pixels = &.{};
+            staged.width = 0;
+            staged.height = 0;
+            staged.fresh = false;
+            return false;
+        };
+    }
+    @memcpy(staged.pixels[0..need], rgba[0..need]);
+    staged.dirty = next_dirty;
+    staged.width = width;
+    staged.height = height;
+    staged.fresh = true;
+    return true;
+}
+
+fn stageSwapLocked(staged: *Staged, width: u32, height: u32, buf: *[]align(4) u8, dirty: ?Rect) bool {
+    const need = @as(usize, width) * @as(usize, height) * 4;
+    if (width == 0 or height == 0 or buf.len < need) return false;
+    staged.dirty = mergeDirty(staged, width, height, dirty);
+    std.mem.swap([]align(4) u8, buf, &staged.pixels);
+    staged.width = width;
+    staged.height = height;
+    staged.fresh = true;
+    return true;
+}
+
 /// `stageFrame` for a frame that differs from the previous one only inside `dirty` (frame
 /// pixels; null = everywhere): the window recomposes just that part of it. A frame that
 /// replaces one not yet composed inherits its area too (union; null wins).
@@ -147,23 +191,18 @@ pub fn stageFrameRegion(gpa: std.mem.Allocator, lock: *SpinLock, staged: *Staged
     if (rgba.len < need) return false;
     lock.lock();
     defer lock.unlock();
-    const same_size = staged.width == width and staged.height == height;
-    staged.dirty = if (staged.fresh) blk: {
-        const prev = staged.dirty orelse break :blk null;
-        const cur = dirty orelse break :blk null;
-        break :blk if (same_size) plugin.unionOf(prev, cur) else null;
-    } else dirty;
-    staged.pixels.clearRetainingCapacity();
-    staged.pixels.appendSlice(gpa, rgba[0..need]) catch {
-        staged.width = 0;
-        staged.height = 0;
-        staged.fresh = false;
-        return false;
-    };
-    staged.width = width;
-    staged.height = height;
-    staged.fresh = true;
-    return true;
+    return stageRegionLocked(gpa, staged, width, height, rgba, dirty);
+}
+
+/// Zero-copy staging: swaps the caller's 4-byte-aligned buffer into `staged` under the
+/// spinlock and returns the previous `staged` buffer for reuse. The caller MUST have
+/// allocated `buf.*` with the same allocator used to destroy `staged`.
+pub fn stageFrameSwap(lock: *SpinLock, staged: *Staged, width: u32, height: u32, buf: *[]align(4) u8, dirty: ?Rect) bool {
+    const need = @as(usize, width) * @as(usize, height) * 4;
+    if (width == 0 or height == 0 or buf.len < need) return false;
+    lock.lock();
+    defer lock.unlock();
+    return stageSwapLocked(staged, width, height, buf, dirty);
 }
 
 /// Take the newest staged frame with a buffer swap: the lock is held for a few word writes,
@@ -206,22 +245,19 @@ pub const FrameMailbox = struct {
         if (rgba.len < need) return false;
         self.lock.lock();
         defer self.lock.unlock();
-        const same_size = self.staged.width == width and self.staged.height == height;
-        self.staged.dirty = if (self.staged.fresh) blk: {
-            const prev = self.staged.dirty orelse break :blk null;
-            const cur = dirty orelse break :blk null;
-            break :blk if (same_size) plugin.unionOf(prev, cur) else null;
-        } else dirty;
-        self.staged.pixels.clearRetainingCapacity();
-        self.staged.pixels.appendSlice(gpa, rgba[0..need]) catch {
-            self.staged.width = 0;
-            self.staged.height = 0;
-            self.staged.fresh = false;
-            return false;
-        };
-        self.staged.width = width;
-        self.staged.height = height;
-        self.staged.fresh = true;
+        if (!stageRegionLocked(gpa, &self.staged, width, height, rgba, dirty)) return false;
+        if (self.wait_state.load(.acquire) != 2) self.wait_state.store(1, .release);
+        return true;
+    }
+
+    /// Zero-copy staging into the mailbox: swaps `buf.*` with `staged.pixels` under the
+    /// spinlock. Caller must allocate/free `buf.*` with the window's allocator.
+    pub fn stageSwap(self: *FrameMailbox, width: u32, height: u32, buf: *[]align(4) u8, dirty: ?Rect) bool {
+        const need = @as(usize, width) * @as(usize, height) * 4;
+        if (width == 0 or height == 0 or buf.len < need) return false;
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (!stageSwapLocked(&self.staged, width, height, buf, dirty)) return false;
         if (self.wait_state.load(.acquire) != 2) self.wait_state.store(1, .release);
         return true;
     }
@@ -358,7 +394,7 @@ pub fn composeContent(
             // Source rows are contiguous: for a frame taller than the content
             // (a stale frame during a shrink-resize) it's enough to truncate the height,
             // so it never spills below the content rect.
-            canvas.blitRgba(dx, dy, front.pixels.items[0 .. @as(usize, fw) * fh * 4], fw, fh, style);
+            canvas.blitRgba(dx, dy, front.pixels[0 .. @as(usize, fw) * fh * 4], fw, fh, style);
         } else {
             // Frame wider than the content: `blitRgba` uses src_w as the stride too,
             // so the width clip has to be done row by row (without touching
@@ -370,7 +406,7 @@ pub fn composeContent(
             row_style.corner_fade_width = 0;
             var sy: u32 = 0;
             while (sy < fh) : (sy += 1) {
-                const src_row = front.pixels.items[@as(usize, sy) * front.width * 4 ..][0 .. @as(usize, fw) * 4];
+                const src_row = front.pixels[@as(usize, sy) * front.width * 4 ..][0 .. @as(usize, fw) * 4];
                 canvas.blitRgba(dx, dy + sy, src_row, fw, 1, row_style);
             }
         }
@@ -432,4 +468,83 @@ test "FrameMailbox: framesTaken and waitTaken wake on swap and cancelWaiters" {
     try std.testing.expect(mb.stage(gpa, 2, 2, &px));
     mb.cancelWaiters();
     try std.testing.expect(mb.waitTaken(2));
+}
+
+test "FrameMailbox: stageSwap newest wins, dirty union, OOM and different sizes" {
+    const gpa = std.testing.allocator;
+    var mb: FrameMailbox = .{};
+    defer mb.deinit(gpa);
+
+    // Undersized buffer or zero dimensions fail without modifying mailbox or buffer.
+    var small = try gpa.alignedAlloc(u8, .@"4", 4);
+    defer gpa.free(small);
+    try std.testing.expect(!mb.stageSwap(2, 2, &small, null));
+    try std.testing.expect(!mb.stageSwap(0, 2, &small, null));
+    try std.testing.expectEqual(@as(usize, 4), small.len);
+    try std.testing.expect(!mb.isFresh());
+
+    // Frame 1 (4x4, dirty rect A) swapped in; caller gets empty slice back.
+    var buf_a = try gpa.alignedAlloc(u8, .@"4", 4 * 4 * 4);
+    defer if (buf_a.len > 0) gpa.free(buf_a);
+    @memset(buf_a, 0x11);
+    const ptr_a = buf_a.ptr;
+    const r1 = Rect{ .x = 0, .y = 0, .w = 2, .h = 2 };
+    try std.testing.expect(mb.stageSwap(4, 4, &buf_a, r1));
+    try std.testing.expectEqual(@as(usize, 0), buf_a.len);
+
+    // Frame 2 (4x4, dirty rect B) replaces unconsumed Frame 1: newest wins, dirty merges.
+    var buf_b = try gpa.alignedAlloc(u8, .@"4", 4 * 4 * 4);
+    defer if (buf_b.len > 0) gpa.free(buf_b);
+    @memset(buf_b, 0x22);
+    const ptr_b = buf_b.ptr;
+    const r2 = Rect{ .x = 2, .y = 1, .w = 2, .h = 3 };
+    try std.testing.expect(mb.stageSwap(4, 4, &buf_b, r2));
+    // Caller got Frame 1's buffer back.
+    try std.testing.expectEqual(ptr_a, buf_b.ptr);
+
+    mb.swap();
+    try std.testing.expectEqual(ptr_b, mb.front.pixels.ptr);
+    try std.testing.expectEqual(@as(u8, 0x22), mb.front.pixels[0]);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 4, .h = 4 }, mb.front.dirty.?);
+
+    // Unconsumed null dirty beats a rect dirty (null wins in both orders).
+    var buf_c = try gpa.alignedAlloc(u8, .@"4", 4 * 4 * 4);
+    defer if (buf_c.len > 0) gpa.free(buf_c);
+    @memset(buf_c, 0x33);
+    try std.testing.expect(mb.stageSwap(4, 4, &buf_c, r1));
+    var buf_d = try gpa.alignedAlloc(u8, .@"4", 4 * 4 * 4);
+    defer if (buf_d.len > 0) gpa.free(buf_d);
+    @memset(buf_d, 0x44);
+    try std.testing.expect(mb.stageSwap(4, 4, &buf_d, null));
+    try std.testing.expect(mb.staged.dirty == null);
+    // A subsequent rect over pending null keeps null.
+    var buf_e = try gpa.alignedAlloc(u8, .@"4", 4 * 4 * 4);
+    defer if (buf_e.len > 0) gpa.free(buf_e);
+    @memset(buf_e, 0x55);
+    try std.testing.expect(mb.stageSwap(4, 4, &buf_e, r2));
+    try std.testing.expect(mb.staged.dirty == null);
+    mb.swap();
+
+    // Different size over pending rect resets dirty to null; larger buffer holds smaller frame.
+    var big = try gpa.alignedAlloc(u8, .@"4", 8 * 8 * 4);
+    @memset(big, 0x66);
+    try std.testing.expect(mb.stageSwap(4, 4, &big, r1));
+    defer if (big.len > 0) gpa.free(big);
+    var small2 = try gpa.alignedAlloc(u8, .@"4", 2 * 2 * 4);
+    @memset(small2, 0x77);
+    try std.testing.expect(mb.stageSwap(2, 2, &small2, r2));
+    defer if (small2.len > 0) gpa.free(small2);
+    try std.testing.expect(mb.staged.dirty == null);
+    mb.swap();
+    try std.testing.expectEqual(@as(u32, 2), mb.front.width);
+    try std.testing.expectEqual(@as(u32, 2), mb.front.height);
+
+    // OOM on copying path leaves mailbox valid and returns false.
+    var fail_alloc = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var mb_oom: FrameMailbox = .{};
+    defer mb_oom.deinit(gpa);
+    const big_src: [64]u8 = @splat(0x88);
+    try std.testing.expect(!mb_oom.stage(fail_alloc.allocator(), 4, 4, &big_src));
+    try std.testing.expect(!mb_oom.isFresh());
+    try std.testing.expectEqual(@as(u32, 0), mb_oom.staged.width);
 }

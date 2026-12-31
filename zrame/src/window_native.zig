@@ -318,6 +318,14 @@ pub const Window = struct {
         if (self.mailbox.stageRegion(self.gpa, width, height, rgba, dirty)) self.inner.wake();
     }
 
+    /// Zero-copy `presentRgbaRegion`: swaps the caller's 4-byte-aligned buffer into the
+    /// mailbox and returns the previously staged buffer in `buf.*` for reuse. The caller
+    /// must allocate and free `buf.*` with the same allocator passed to `Window.init`.
+    /// Any thread; the newest frame wins.
+    pub fn presentRgbaSwap(self: *Window, width: u32, height: u32, buf: *[]align(4) u8, dirty: ?Rect) void {
+        if (self.mailbox.stageSwap(width, height, buf, dirty)) self.inner.wake();
+    }
+
     /// Keep `px` on the right of the content for the app's overlay. Any thread.
     pub fn reserveGutter(self: *Window, px: u32) void {
         self.gutter_right.store(px, .release);
