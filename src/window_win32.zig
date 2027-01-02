@@ -261,8 +261,9 @@ pub const Window = if (builtin.os.tag != .windows) struct {} else struct {
     pointer_x: f32 = 0,
     pointer_y: f32 = 0,
     tracking_leave: bool = false,
-    /// Button of the press being delivered to `on_mouse` (0 outside one): `beginMove`
-    /// picks the OS move loop for the left button, its own drag for the others.
+    /// Button of the press being delivered to `on_mouse`, or a right/middle button still
+    /// held after its press (0 otherwise): `beginMove` picks the OS move loop for the
+    /// left button, its own drag for the others.
     press_button: u32 = 0,
     /// A window drag with a non-left button in progress: cursor and window origin
     /// (screen px) at its start. The OS loop (`WM_NCLBUTTONDOWN`) only follows the
@@ -1167,7 +1168,9 @@ pub const Window = if (builtin.os.tag != .windows) struct {} else struct {
                 }
                 self.press_button = if (pressed) button else 0;
                 self.mouse(.{ .kind = if (pressed) .press else .release, .x = self.pointer_x, .y = self.pointer_y, .button = button });
-                self.press_button = 0;
+                // A right or middle button held down stays known, so a later motion event
+                // can still start the move (see `beginMove`).
+                if (button == wl.BTN_LEFT) self.press_button = 0;
                 self.inputRedraw();
                 if (self.needs_redraw) self.redraw();
                 return 0;

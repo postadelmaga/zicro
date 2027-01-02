@@ -580,7 +580,8 @@ pub const Window = if (builtin.os.tag != .macos) struct {} else struct {
     /// from the key event's `characters`, as WM_CHAR on Win32).
     text_from_key: bool = false,
     last_tick_ns: u64 = 0,
-    /// NSEvent type of the press being delivered to `on_mouse` (0 outside one):
+    /// NSEvent type of the press being delivered to `on_mouse`, or of a right/middle
+    /// button still held after its press (0 otherwise):
     /// `beginMove` hands a left press to AppKit, the other buttons to `move_drag`.
     press_type: u64 = 0,
     /// A window drag with a non-left button in progress: pointer and window origin
@@ -1024,11 +1025,16 @@ pub const Window = if (builtin.os.tag != .macos) struct {} else struct {
                 const p = self.mouseAt(ev);
                 self.press_type = ns_type;
                 trace("mouse down: type {d}", .{ns_type});
-                defer self.press_type = 0;
+                // A right or middle button held down stays known until its release, so a
+                // later drag event can still start the move (see `beginMove`).
+                defer if (ns_type == NSLeftMouseDown) {
+                    self.press_type = 0;
+                };
                 self.emitMouse(.{ .kind = .press, .x = p.x, .y = p.y, .button = buttonOf(ns_type) });
             },
             NSLeftMouseUp, NSRightMouseUp, NSOtherMouseUp => {
                 self.move_drag = null;
+                self.press_type = 0;
                 const p = self.mouseAt(ev);
                 self.emitMouse(.{ .kind = .release, .x = p.x, .y = p.y, .button = buttonOf(ns_type) });
             },
